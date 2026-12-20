@@ -350,13 +350,12 @@ fn validate_csr_key_signature_match(csr_pem: &str) -> Result<(), String> {
             }
         }
         // Ed25519
-        "1.3.101.112" => {
-            if sig_oid != "1.3.101.112" {
-                return Err(format!(
-                    "certificate signing request curve/signature mismatch: Ed25519 public key requires Ed25519 signature, got {sig_oid}"
-                ));
-            }
+        "1.3.101.112" if sig_oid != "1.3.101.112" => {
+            return Err(format!(
+                "certificate signing request curve/signature mismatch: Ed25519 public key requires Ed25519 signature, got {sig_oid}"
+            ));
         }
+        "1.3.101.112" => {}
         _ => {}
     }
     Ok(())
