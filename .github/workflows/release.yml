@@ -6,19 +6,98 @@ on:
       - "v*.*.*"
       - "v*.*.*-dryrun"
 
+permissions:
+  contents: read
+
 jobs:
+  # 发版闸门：tag push 不触发分支 CI，先在 tag 上跑一遍 fmt + 全量测试。
+  test:
+    name: Release gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Cargo fmt
+        run: cargo fmt --all -- --check
+      - name: Cargo test (release)
+        run: cargo test --release --all-features -- --test-threads=1
+
+  build-binaries:
+    name: Build ${{ matrix.target }}
+    needs: [test]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Install musl toolchain
+        if: contains(matrix.target, 'musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Cargo build
+        # ring 等 C 依赖按 target 取 CC；链接器指向 musl-gcc 才能真静态。
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          AR_x86_64_unknown_linux_musl: ar
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          AR_aarch64_unknown_linux_musl: ar
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Package tarball
+        # 包内顶层就是 `wist-pki`（与 wist-center / wist-field-api 一致）：
+        # 解到 `<stack>/bin/<triple>/` 即为 `bin/<triple>/wist-pki`。
+        run: |
+          mkdir -p artifacts
+          cp "target/${{ matrix.target }}/release/wist-pki" artifacts/wist-pki
+          tar -czf "wist-pki-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" -C artifacts wist-pki
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wist-pki-${{ matrix.target }}
+          path: wist-pki-${{ github.ref_name }}-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
   create-release:
     name: Create GitHub Release
+    needs: [build-binaries]
     if: ${{ startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
+          files: artifacts/*.tar.gz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -40,6 +119,11 @@ jobs:
           echo "tag=$tag version=$version"
           if [ "$tag" != "$version" ]; then
             echo "::error::tag v$tag 与 Cargo.toml 的 $version 不一致"
+            exit 1
+          fi
+          want="$(cat version.txt | tr -d '[:space:]')"
+          if [ "$want" != "$version" ]; then
+            echo "::error::version.txt 是 $want，Cargo.toml 是 $version"
             exit 1
           fi
 

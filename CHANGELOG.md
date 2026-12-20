@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.1] - 2026-12-20
+
+### Added
+
+- GitHub Release 提供多平台 `wist-pki` 二进制制品（无需在部署机装 Rust）：
+  `x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`aarch64-apple-darwin`；
+  包内顶层为 `wist-pki`，解到 `<stack>/bin/<triple>/` 即可被 `wist-pki.sh` 发现。
+- 发布 workflow 增加 tag 上的 fmt + `cargo test --release` 门禁，并校验 `version.txt` 与 `Cargo.toml` 一致。
+
+### Fixed
+
+- 修复 `ca.rs` 的 clippy `collapsible_match`（`0.2.0` tag 之后合入但未进 tag）。
+- CI Security Audit 补齐 `checks: write` / `issues: write` 权限。
+
 ## [0.2.0] - 2026-12-20
 
 ### Added

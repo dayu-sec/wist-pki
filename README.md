@@ -3,6 +3,22 @@
 从 `wist-center`（CA-G 签发 / 服务端 mTLS）与 `wist-gwlinkd`（客户端 keypair / mTLS client）抽出的
 可复用 PKI 原语，供 `wist-ingest-ctrl` / `wist-ingest-web` 这类"中心 ↔ 站点"链路共用。
 
+## 安装 CLI（部署机无 Rust 时用预编译件）
+
+GitHub Release 提供多平台 `wist-pki` 二进制（`x86_64-unknown-linux-musl` /
+`aarch64-unknown-linux-musl` / `aarch64-apple-darwin`）。按目标平台下载后解到栈的
+`bin/<triple>/`：
+
+```bash
+# 例：x86_64 Linux 栈
+mkdir -p bin/x86_64-unknown-linux-musl
+curl -fsSL "https://github.com/dayu-sec/wist-pki/releases/download/v0.2.1/wist-pki-v0.2.1-x86_64-unknown-linux-musl.tar.gz" \
+  | tar -xz -C bin/x86_64-unknown-linux-musl
+bin/x86_64-unknown-linux-musl/wist-pki
+```
+
+也可以 `cargo install wist-pki --version 0.2.1`，或者设置 `WIST_PKI_BIN=/path/to/wist-pki`。
+
 ## 三种角色
 
 | 角色 | API | 说明 |
