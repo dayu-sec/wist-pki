@@ -14,6 +14,7 @@ use rcgen::{
 use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use time::{Duration, OffsetDateTime};
+use x509_parser::certification_request::X509CertificationRequest;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::identity::gateway_uri;
@@ -113,6 +114,14 @@ impl CertificateAuthority {
 
     /// 生成一把新的自签 CA；返回 `(实例, 证书 PEM, 私钥 PEM)`。
     pub fn generate(common_name: &str) -> Result<(Self, String, String), String> {
+        Self::generate_with_days(common_name, 3650)
+    }
+
+    /// 同 [`generate`]，指定 CA 有效期（天）。
+    pub fn generate_with_days(
+        common_name: &str,
+        days: i64,
+    ) -> Result<(Self, String, String), String> {
         if common_name.trim().is_empty() {
             return Err("CA common name must not be empty".to_string());
         }
@@ -121,7 +130,12 @@ impl CertificateAuthority {
             .distinguished_name
             .push(DnType::CommonName, common_name.to_string());
         params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-        let key = KeyPair::generate().map_err(|err| format!("failed to generate CA key: {err}"))?;
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let now = OffsetDateTime::now_utc();
+        params.not_before = now - Duration::seconds(CLIENT_CERT_NOT_BEFORE_SKEW_SECONDS);
+        params.not_after = now + Duration::days(days.max(1));
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+            .map_err(|err| format!("failed to generate CA key: {err}"))?;
         let certificate = params
             .self_signed(&key)
             .map_err(|err| format!("failed to self-sign CA: {err}"))?;
@@ -129,6 +143,52 @@ impl CertificateAuthority {
         let key_pem = key.serialize_pem();
         let ca = Self::from_pem(&certificate_pem, &key_pem)?;
         Ok((ca, certificate_pem, key_pem))
+    }
+
+    /// 按 CSR 签一张自定义叶证书（DNS / IP SAN + serverAuth/clientAuth）。
+    pub fn issue_leaf(
+        &self,
+        csr_pem: &str,
+        common_name: &str,
+        dns_names: &[String],
+        ip_addresses: &[std::net::IpAddr],
+        client_auth: bool,
+        ttl_seconds: i64,
+    ) -> Result<IssuedCertificate, String> {
+        let mut sans = Vec::new();
+        for name in dns_names {
+            validate_dns_name(name)?;
+            sans.push(SanType::DnsName(
+                name.clone()
+                    .try_into()
+                    .map_err(|_| format!("invalid DNS SAN: {name}"))?,
+            ));
+        }
+        for ip in ip_addresses {
+            sans.push(SanType::IpAddress(*ip));
+        }
+        let (key_usages, extended_key_usages) = if client_auth {
+            (
+                vec![KeyUsagePurpose::DigitalSignature],
+                vec![ExtendedKeyUsagePurpose::ClientAuth],
+            )
+        } else {
+            (
+                vec![
+                    KeyUsagePurpose::DigitalSignature,
+                    KeyUsagePurpose::KeyEncipherment,
+                ],
+                vec![ExtendedKeyUsagePurpose::ServerAuth],
+            )
+        };
+        self.issue(
+            csr_pem,
+            common_name,
+            sans,
+            key_usages,
+            extended_key_usages,
+            ttl_seconds,
+        )
     }
 
     pub fn ca_certificate_pem(&self) -> &str {
@@ -210,6 +270,7 @@ impl CertificateAuthority {
         ttl_seconds: i64,
     ) -> Result<IssuedCertificate, String> {
         validate_ttl(ttl_seconds)?;
+        validate_csr_key_signature_match(csr_pem)?;
         let csr = CertificateSigningRequestParams::from_pem(csr_pem)
             .map_err(|err| format!("failed to parse certificate signing request: {err}"))?;
 
@@ -252,9 +313,53 @@ impl CertificateAuthority {
 
 /// 仅**校验 CSR 可解析**（不签发）。
 pub fn validate_csr(csr_pem: &str) -> Result<(), String> {
+    validate_csr_key_signature_match(csr_pem)?;
     CertificateSigningRequestParams::from_pem(csr_pem)
         .map(|_| ())
         .map_err(|err| format!("failed to parse certificate signing request: {err}"))
+}
+
+/// rcgen 0.13 从 CSR 构造证书时用**CSR 签名算法**决定 SPKI 算法标识；若 P-384 公钥
+/// 用 SHA-256 签 CSR，签出的证书会把曲线写成 P-256（公钥点仍是 P-384）而被 TLS 端拒收。
+/// 这里把这种不一致挡在签出前。
+fn validate_csr_key_signature_match(csr_pem: &str) -> Result<(), String> {
+    let pem = pem::parse(csr_pem)
+        .map_err(|err| format!("failed to parse certificate signing request: {err}"))?;
+    let (_, csr) = X509CertificationRequest::from_der(pem.contents())
+        .map_err(|err| format!("failed to parse certificate signing request: {err}"))?;
+    let spki = &csr.certification_request_info.subject_pki;
+    let key_oid = spki.algorithm.algorithm.to_id_string();
+    let sig_oid = csr.signature_algorithm.algorithm.to_id_string();
+    match key_oid.as_str() {
+        // id-ecPublicKey
+        "1.2.840.10045.2.1" => {
+            let point_len = spki.subject_public_key.data.len();
+            let expected = match point_len {
+                97 => "1.2.840.10045.4.3.3", // ecdsa-with-SHA384（P-384）
+                65 => "1.2.840.10045.4.3.2", // ecdsa-with-SHA256（P-256）
+                other => {
+                    return Err(format!(
+                        "unsupported EC public key length {other} in certificate signing request"
+                    ));
+                }
+            };
+            if sig_oid != expected {
+                return Err(format!(
+                    "certificate signing request curve/signature mismatch: EC point length {point_len} requires signature OID {expected}, got {sig_oid} (sign P-384 CSRs with -sha384)"
+                ));
+            }
+        }
+        // Ed25519
+        "1.3.101.112" => {
+            if sig_oid != "1.3.101.112" {
+                return Err(format!(
+                    "certificate signing request curve/signature mismatch: Ed25519 public key requires Ed25519 signature, got {sig_oid}"
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// 从文件载入 CA；两边都缺失则生成一把新的并落盘（证书 `0644` / 私钥 `0600`）。
@@ -576,6 +681,35 @@ mod tests {
     fn validate_csr_accepts_and_rejects() {
         assert!(validate_csr(&csr("x")).is_ok());
         assert!(validate_csr("not a csr").is_err());
+    }
+
+    #[test]
+    fn p384_csr_keeps_p384_curve_in_issued_certificate() {
+        let (ca, _pem, _key) = ca();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("p384 key");
+        let mut params = CertificateParams::default();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, "p384.test");
+        let csr_pem = params
+            .serialize_request(&key)
+            .expect("csr")
+            .pem()
+            .expect("csr pem");
+        assert!(validate_csr(&csr_pem).is_ok());
+        let issued = ca
+            .issue_server_certificate(&csr_pem, &["p384.test".to_string()], 3600)
+            .expect("issue");
+        let (_, parsed) = X509Certificate::from_der(&issued.certificate_der).expect("parse cert");
+        let spki = parsed.public_key();
+        assert_eq!(spki.subject_public_key.data.len(), 97);
+        let p384_oid = [0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22];
+        assert!(
+            spki.raw
+                .windows(p384_oid.len())
+                .any(|window| window == p384_oid),
+            "issued SPKI must carry secp384r1, not the CSR signature digest curve"
+        );
     }
 
     #[test]

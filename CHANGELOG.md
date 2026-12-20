@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.0] - 2026-12-20
+
+### Added
+
+- 新增 `wist-pki` 命令行（把栈脚本里的密钥/证书生成固化为 Rust）：
+  - `key ensure`：幂等生成/导出密钥与公钥行（新生成默认 ECDSA P-384）；
+  - `ca ensure`：幂等生成自签 CA；
+  - `leaf ensure`：按 SAN/EKU/有效期签叶证书，支持 CSR、自签与幂等刷新。
+- `CertificateAuthority::generate_with_days` 与 `issue_leaf`（自定义 DNS/IP SAN、serverAuth/clientAuth）。
+
+### Changed
+
+- `CertificateAuthority::generate` 默认改为 ECDSA P-384，并写入 CA 的 KeyCertSign/CrlSign 用途。
+
 ## [0.1.2] - 2026-10-29
 
 ### 发布
